@@ -10,8 +10,11 @@ Settings can be adjusted using command-line options:
   -h [ --height ] arg (=480)           Height  
   -s [ --shutter ] arg (=16666)        Shutter speed in us  
   --fps arg (=0)                       Target FPS limit (0=disabled, adds delay to maintain frame rate)
-  --max-pending-process arg (=0)       Max in-flight transform jobs (0=unlimited). Set to 1 for lowest latency (drops frames when busy)
-  --max-pending-send arg (=0)          Max in-flight send jobs (0=unlimited). Set to 1-2 for lowest latency (drops frames when busy)
+  --max-pending-process arg (=1)       Max in-flight transform jobs (0=unlimited, default 1=lowest latency, drops frames when busy)
+  --max-pending-send arg (=1)          Max in-flight send jobs (0=unlimited, default 1=lowest latency, drops frames when busy)
+  --send-timeout-ms arg (=100)         Socket send timeout in ms (SO_SNDTIMEO); abandons a frame if HyperHDR stalls
+  --no-realtime                        Disable SCHED_FIFO real-time scheduling (still pins threads to cores)
+  --rt-priority arg (=10)              SCHED_FIFO priority for capture/worker threads (1-99, default 10)
   -g [ --gain ] arg (=1)               Camera gain  
   -b [ --wbgain ] arg (=1.0,1.0)       White balance gains  
   -f [ --focus ] arg (=-1)             Manual focus lens position (-1 keeps default)
@@ -216,24 +219,36 @@ Use `--cpuonly` to force CPU transforms (much lower performance).
 ### Low latency tuning
 This app runs capture/transform/send asynchronously. If the CPU/GPU or HyperHDR connection can't keep up, the internal queues can grow which increases end-to-end latency.
 
-To keep latency bounded (at the cost of dropping frames under load), use:
-- `--max-pending-process 1`: don't queue transforms; drop frames while busy
-- `--max-pending-send 1` (or `2`): don't queue sends; drop frames while busy
+**Bounded queues (default).** As of the latency-first defaults, in-flight work is capped at 1 so a momentary slowdown drops a frame instead of delaying every later frame ("latest-frame-wins"):
+- `--max-pending-process 1` (default): don't queue transforms; drop frames while busy
+- `--max-pending-send 1` (default): don't queue sends; drop frames while busy
 
-If HyperHDR is restarting or the socket is temporarily down, the sender can otherwise block on connect attempts. To keep the send loop responsive, tune:
+Set either to `0` to restore the old unbounded (queue-everything) behavior.
+
+**Real-time scheduling (default on).** For lowest jitter the app raises its capture and worker threads to `SCHED_FIFO` and pins them to dedicated CPU cores (capture→core 1, transform/send worker→core 2, leaving core 0 for the kernel/IRQs and libcamera). Core pinning is applied only when at least 4 cores are online (Pi 4/5); on fewer cores it applies priority only.
+- This needs the `CAP_SYS_NICE` capability (or root). Without it the app prints one warning and continues at normal priority — see the systemd unit in the setup guide for granting it.
+- `--no-realtime`: disable `SCHED_FIFO` (threads are still pinned).
+- `--rt-priority N`: set the FIFO priority (1–99, default 10 — kept well below kernel threads at ~50).
+
+**Send timeout.** The send is fused onto the worker thread, so a hung HyperHDR could otherwise stall the pipeline. `--send-timeout-ms` (default 100) bounds a blocking write via `SO_SNDTIMEO`; on timeout the frame is abandoned and the connection re-established.
+
+If HyperHDR is restarting or the socket is temporarily down, the sender can otherwise block on connect attempts. To keep it responsive, tune:
 - `--connect-timeout-ms 250` (or lower): limits how long a single connect attempt can block
 - `--reconnect-interval-ms 250` (or higher): limits how often reconnect attempts are made while disconnected
 
 Examples:
 ```
-# Lowest latency (bounded) when using a transform
-./hyperion-cam --transform "..." --max-pending-process 1 --max-pending-send 1
+# Lowest latency uses the defaults; just run with your transform
+./hyperion-cam --transform "..."
 
-# Lowest latency (bounded) without transform
-./hyperion-cam --max-pending-send 1
+# Restore unbounded queueing (old behavior)
+./hyperion-cam --transform "..." --max-pending-process 0 --max-pending-send 0
+
+# Disable real-time scheduling (e.g. running without CAP_SYS_NICE on purpose)
+./hyperion-cam --no-realtime
 
 # When HyperHDR restarts frequently (avoid connect-stalls/spam)
-./hyperion-cam --max-pending-send 1 --connect-timeout-ms 100 --reconnect-interval-ms 250
+./hyperion-cam --connect-timeout-ms 100 --reconnect-interval-ms 250 --send-timeout-ms 100
 ```
 
 ### Performance / profiling knobs

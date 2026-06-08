@@ -212,11 +212,18 @@ After=multi-user.target
 Type=simple
 Restart=always
 RestartSec=3
+# Allow real-time (SCHED_FIFO) scheduling for lowest jitter.
+AmbientCapabilities=CAP_SYS_NICE
+LimitRTPRIO=99
 ExecStart=/home/rpi/hyperion-cam/Release/hyperion-cam -c /tmp/hyperhdr-domain --nv12 --crop 1690,1034,1160,742 -t 0,26:640,0:0,450:640,480 -b 2.632,1.626 -s 13600 --saturation 0.7383 --focus 0.93
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+> **Real-time scheduling:** hyperion-cam pins its capture/worker threads to dedicated cores and runs them at `SCHED_FIFO` by default for the lowest possible jitter. This requires `CAP_SYS_NICE` — the `AmbientCapabilities=CAP_SYS_NICE` and `LimitRTPRIO=99` lines above grant it (they are also already available if the service runs as root). Without it the app prints one warning and keeps running at normal priority. Use `--no-realtime` to opt out, or `--rt-priority N` to change the priority.
+
+> **Latency-first defaults:** in-flight transform/send work is capped at 1 (`--max-pending-process 1 --max-pending-send 1`), so under momentary load a frame is dropped rather than delaying the next one. The send is fused onto the worker thread and bounded by `--send-timeout-ms` (100 ms). Pass `--max-pending-process 0 --max-pending-send 0` to restore unbounded queueing. See the [usage page](Usage-and-settings.md) for details.
 
 Enable and start:
 ```bash
